@@ -45,6 +45,8 @@ const PLAN_LIMITS: Record<UserPlan, number | null> = {
 };
 
 function getPlanLimit(plan: UserPlan): number | null {
+  // ★ プロプランは上限なし（null）。nullish合体で100が返らないよう厳密に判定
+  if (plan === "pro") return null;
   return PLAN_LIMITS[plan] ?? 100;
 }
 
@@ -979,7 +981,7 @@ export async function POST(req: NextRequest) {
         console.log(`[KANTENO_ASSESS] classified genre=${detectedGenre} plan=${userPlan} googleLens=${googleLensInfo?.bestGuessTitle ?? 'none'} elapsed=${classifyMs}ms`);
 
         // 月次上限チェック（プロプランは無制限のためスキップ）
-        if (planLimit !== null) {
+        if (userPlan !== "pro" && planLimit !== null) {
           const wouldBe = Number((monthUsage.used + units).toFixed(1));
           if (wouldBe > planLimit) {
             sendEvent("error", {
