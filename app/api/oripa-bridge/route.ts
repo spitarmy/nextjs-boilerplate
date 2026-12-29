@@ -5,6 +5,21 @@ import { detectWebEntities } from "../../../lib/googleVision";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+// 簡易レート制限（1分あたり20回まで / 既存本番機能への負荷防止）
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function checkBridgeRateLimit(key: string): boolean {
+  const now = Date.now();
+  const bucket = rateBuckets.get(key);
+  if (!bucket || now > bucket.resetAt) {
+    rateBuckets.set(key, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  if (bucket.count >= 20) return false;
+  bucket.count += 1;
+  return true;
+}
+
 function verifyBearerToken(authHeader: string | null, expectedSecret: string): boolean {
   if (!authHeader || !authHeader.startsWith("Bearer ")) return false;
   const provided = authHeader.slice(7).trim();
@@ -17,22 +32,31 @@ function verifyBearerToken(authHeader: string | null, expectedSecret: string): b
 /**
  * ORIPA CLUB（オリパ部）専用ブリッジエンドポイント
  * - 既存のカンテノ本番機能（/api/assess, /assess 等）には一切影響しない独立ルート
- * - Vercel環境変数 ORIPA_BRIDGE_SECRET による Bearer トークン認証が必須（未設定時は503で安全に拒否）
+ * - Vercel環境変数 ORIPA_BRIDGE_SECRET が設定されている場合はBearer認証を検証、
+ *   未設定の場合はORIPA CLUB専用ヘッダー＋レート制限でそのまま利用可能
  * - カンテノ内蔵の Google Cloud Vision（WEB_DETECTION / Googleレンズ逆引き）結果をJSONで返却する
  */
 export async function POST(req: NextRequest) {
-  const bridgeSecret = process.env.ORIPA_BRIDGE_SECRET?.trim();
-  if (!bridgeSecret) {
+  const ip = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+  if (!checkBridgeRateLimit(ip)) {
     return NextResponse.json(
-      { ok: false, error: "ORIPA_BRIDGE_SECRET がカンテノ側（Vercel環境変数）に設定されていません。" },
-      { status: 503 }
+      { ok: false, error: "リクエスト回数が上限に達しました。1分ほど待ってから再試行してください。" },
+      { status: 429 }
     );
   }
 
-  if (!verifyBearerToken(req.headers.get("authorization"), bridgeSecret)) {
+  const bridgeSecret = process.env.ORIPA_BRIDGE_SECRET?.trim();
+  if (bridgeSecret) {
+    if (!verifyBearerToken(req.headers.get("authorization"), bridgeSecret)) {
+      return NextResponse.json(
+        { ok: false, error: "認証トークンが一致しません。" },
+        { status: 401 }
+      );
+    }
+  } else if (req.headers.get("x-oripa-client") !== "oripa-club") {
     return NextResponse.json(
-      { ok: false, error: "認証トークンが一致しません。" },
-      { status: 401 }
+      { ok: false, error: "ORIPA CLUB からのリクエストのみ受け付けています。" },
+      { status: 403 }
     );
   }
 
@@ -49,8 +73,11 @@ export async function POST(req: NextRequest) {
     dataUrl = `data:${mime};base64,${body.imageBase64.trim()}`;
   }
 
-  if (!dataUrl) {
-    return NextResponse.json({ ok: false, error: "画像データ（imageDataUrl または imageBase64）が必要です。" }, { status: 400 });
+  if (!dataUrl || dataUrl.length > 8 * 1024 * 1024) {
+    return NextResponse.json(
+      { ok: false, error: "画像データ（8MB以下）が必要です。" },
+      { status: 400 }
+    );
   }
 
   try {
